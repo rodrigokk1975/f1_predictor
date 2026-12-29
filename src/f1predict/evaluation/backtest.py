@@ -51,6 +51,7 @@ def run_temporal_backtest(
     session_race_all: pd.DataFrame | None = None,
     session_weekend_all: pd.DataFrame | None = None,
     retrain_frequency: Literal["race", "season"] = "race",
+    train_min_year: int | None = None,
     monte_carlo_samples: int = 1500,
     random_state: int = 42,
 ) -> BacktestResult:
@@ -66,6 +67,15 @@ def run_temporal_backtest(
     if mode == PredictionMode.AUTO:
         raise ValueError("Informe modo concreto ('post-qualifying' ou 'pre-weekend') para backtest.")
 
+    # Limita a geração de linhas de features à janela relevante de treino/teste,
+    # mantendo todo o histórico mais antigo em `race_results_all` para consulta de circuitos!
+    feat_min_year = train_min_year if train_min_year is not None else max(2014, start_year - 3)
+    logger.info(
+        "[BACKTEST %s] Construindo matriz temporal de atributos (%d–%d)...",
+        mode.value,
+        feat_min_year,
+        end_year,
+    )
     built = build_historical_feature_dataset(
         race_results_all=race_results_all,
         mode=mode,
@@ -74,9 +84,17 @@ def run_temporal_backtest(
         pit_stops_all=pit_stops_all,
         session_race_all=session_race_all,
         session_weekend_all=session_weekend_all,
+        min_year=feat_min_year,
+        max_year=end_year,
     )
     full_df = built.dataframe
     feature_cols = built.feature_columns
+    logger.info(
+        "[BACKTEST %s] Matriz pronta: %d linhas, %d atributos. Avaliando modelos...",
+        mode.value,
+        len(full_df),
+        len(feature_cols),
+    )
 
     if full_df.empty:
         return BacktestResult(
@@ -113,6 +131,7 @@ def run_temporal_backtest(
     }
 
     for model in models:
+        logger.info("[BACKTEST %s] Executando walk-forward para modelo: %s", mode.value, model.name)
         race_metrics: list[RaceEvaluationMetrics] = []
         past_pred_pos: list[float] = []
         past_actual_pos: list[float] = []

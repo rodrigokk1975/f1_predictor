@@ -78,8 +78,8 @@ class AppConfig:
     min_circuit_history_races: int = 3
     target_circuit_history_races: int = 4
     default_warmup_years: int = 3
-    jolpica_min_delay_seconds: float = 0.35
-    jolpica_max_retries: int = 3
+    jolpica_min_delay_seconds: float = 1.0
+    jolpica_max_retries: int = 5
     enrich_sessions: bool = True
     random_seed: int = 42
     monte_carlo_samples: int = 5000

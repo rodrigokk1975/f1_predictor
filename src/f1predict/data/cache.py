@@ -48,7 +48,10 @@ class LocalDataCache:
             import fastf1
 
             self.config.fastf1_cache_dir.mkdir(parents=True, exist_ok=True)
-            fastf1.Cache.enable_cache(str(self.config.fastf1_cache_dir))
+            if hasattr(fastf1.Cache, "configure"):
+                fastf1.Cache.configure(cache_dir=str(self.config.fastf1_cache_dir))
+            else:
+                fastf1.Cache.enable_cache(str(self.config.fastf1_cache_dir))
             self._fastf1_enabled = True
             logger.debug("Cache FastF1 ativado em: %s", self.config.fastf1_cache_dir)
             return True

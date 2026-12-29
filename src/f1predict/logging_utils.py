@@ -17,7 +17,8 @@ def get_logger(name: str) -> logging.Logger:
 
 def configure_logging(verbose: bool = False) -> None:
     """Configura o logging da aplicação e reduz ruído excessivo de libs externas."""
-    level = logging.DEBUG if verbose else logging.INFO
+    app_level = logging.DEBUG if verbose else logging.INFO
+    root_level = logging.DEBUG if verbose else logging.ERROR
     handler = RichHandler(
         console=_CONSOLE,
         show_time=False,
@@ -26,13 +27,18 @@ def configure_logging(verbose: bool = False) -> None:
         markup=False,
     )
     logging.basicConfig(
-        level=level,
+        level=root_level,
         format="%(message)s",
         handlers=[handler],
         force=True,
     )
-    # Reduz verbosidade padrão do FastF1/urllib3 quando não estiver em modo verbose
+    logging.getLogger("f1predict").setLevel(app_level)
     if not verbose:
-        logging.getLogger("fastf1").setLevel(logging.WARNING)
-        logging.getLogger("urllib3").setLevel(logging.WARNING)
-        logging.getLogger("requests").setLevel(logging.WARNING)
+        for noisy in ("fastf1", "urllib3", "requests", "requests_cache"):
+            logging.getLogger(noisy).setLevel(logging.ERROR)
+        try:
+            import fastf1
+
+            fastf1.set_log_level("ERROR")
+        except Exception:
+            pass

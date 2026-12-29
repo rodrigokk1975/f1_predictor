@@ -273,17 +273,20 @@ def backtest(
         extra_q_frames = []
         for cid, j_cid, first_y in circuits_to_check:
             existing = 0
+            existing_years: set[int] = set()
             if not ds.race_results.empty:
                 sub = ds.race_results[
                     (ds.race_results["circuit_id"] == cid) & (ds.race_results["year"] < first_y)
                 ]
                 existing = int(sub[["year", "round"]].drop_duplicates().shape[0])
+                existing_years = {int(y) for y in sub["year"].unique().tolist()}
             if existing < cfg.min_circuit_history_races:
                 er, eq = fetcher.get_extended_circuit_history(
                     circuit_id=cid,
                     before_year=first_y,
                     jolpica_circuit_id=j_cid,
                     max_races=cfg.target_circuit_history_races,
+                    existing_years=existing_years,
                 )
                 if not er.empty:
                     extra_r_frames.append(er)
@@ -321,6 +324,7 @@ def backtest(
             session_weekend_all=ds.session_weekend,
             start_year=start_year,
             end_year=end_year,
+            train_min_year=load_start,
             mode=m,
             retrain_frequency=retrain_frequency,
         )

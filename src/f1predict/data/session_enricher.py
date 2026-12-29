@@ -48,10 +48,18 @@ def _timedelta_to_seconds(series: pd.Series) -> pd.Series:
     return pd.to_numeric(series, errors="coerce")
 
 
+def _safe_session_attr(session: Any, attr: str) -> Any:
+    """Acessa propriedades do FastF1 com segurança contra `DataNotLoadedError`."""
+    try:
+        return getattr(session, attr, None)
+    except Exception:
+        return None
+
+
 def _extract_driver_code_to_id(session: Any) -> dict[str, str]:
     """Cria mapa Abbreviation -> driver_id canônico a partir de `session.results`."""
     mapping: dict[str, str] = {}
-    results = getattr(session, "results", None)
+    results = _safe_session_attr(session, "results")
     if results is None or len(results) == 0:
         return mapping
     for _, row in results.iterrows():
@@ -126,7 +134,7 @@ class SessionEnricher:
         report: DataAvailabilityReport,
     ) -> pd.DataFrame:
         """Agrega voltas, compostos, safety cars e clima de uma corrida concluída."""
-        laps = getattr(session, "laps", None)
+        laps = _safe_session_attr(session, "laps")
         if laps is None or laps.empty:
             report.notes.append("Tabela de voltas indisponível para esta corrida.")
             return pd.DataFrame()
@@ -137,7 +145,7 @@ class SessionEnricher:
         # Clima histórico da corrida (exclusivo para análises de corridas já concluídas)
         race_had_rain = np.nan
         race_avg_track_temp = np.nan
-        weather = getattr(session, "weather_data", None)
+        weather = _safe_session_attr(session, "weather_data")
         if weather is not None and not weather.empty:
             report.has_weather = True
             if "Rainfall" in weather.columns:
@@ -157,7 +165,7 @@ class SessionEnricher:
             race_sc_vsc_ratio = float(sc_mask.mean()) if len(statuses) > 0 else np.nan
             report.has_race_control = True
 
-        rcm = getattr(session, "race_control_messages", None)
+        rcm = _safe_session_attr(session, "race_control_messages")
         if rcm is not None and not rcm.empty:
             report.has_race_control = True
             msg_col = rcm.get("Message")
@@ -327,7 +335,7 @@ class SessionEnricher:
 
     def _summarize_practice_session(self, session: Any, sess_code: str) -> pd.DataFrame:
         """Extrai ritmo de volta rápida, ritmo de long run e consistência de um treino livre."""
-        laps = getattr(session, "laps", None)
+        laps = _safe_session_attr(session, "laps")
         if laps is None or laps.empty:
             return pd.DataFrame()
 
@@ -387,14 +395,14 @@ class SessionEnricher:
         self, session: Any, report: DataAvailabilityReport
     ) -> pd.DataFrame:
         """Extrai métricas de setores, velocidade final e clima da sessão de classificação."""
-        laps = getattr(session, "laps", None)
+        laps = _safe_session_attr(session, "laps")
         if laps is None or laps.empty:
             return pd.DataFrame()
 
         driver_map = _extract_driver_code_to_id(session)
         quali_track_temp = np.nan
         quali_had_rain = np.nan
-        weather = getattr(session, "weather_data", None)
+        weather = _safe_session_attr(session, "weather_data")
         if weather is not None and not weather.empty:
             report.has_weather = True
             if "TrackTemp" in weather.columns:

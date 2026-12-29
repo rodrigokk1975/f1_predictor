@@ -13,10 +13,10 @@ from f1predict.models.ml_models import (
 
 
 def get_default_model_name(mode: PredictionMode) -> str:
-    """Retorna o modelo padrão recomendado para cada modo."""
+    """Retorna o modelo padrão recomendado para cada modo (selecionado por evidência do backtest)."""
     if mode == PredictionMode.POST_QUALIFYING:
-        return "lgbm_regressor"
-    return "lgbm_regressor"
+        return "ridge"
+    return "ridge"
 
 
 def build_model_by_name(name: str, random_state: int = 42) -> RacePredictor:

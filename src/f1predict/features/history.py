@@ -25,25 +25,34 @@ from f1predict.data.entities import get_circuit_track_type
 from f1predict.features.guard import TemporalCutoffGuard
 
 
+def _to_clean_float_array(values: pd.Series | np.ndarray) -> np.ndarray:
+    """Converte rapidamente série/array numérico para vetor NumPy sem NaNs."""
+    if isinstance(values, pd.Series):
+        arr = values.to_numpy(dtype=float, na_value=np.nan)
+    else:
+        arr = np.asarray(values, dtype=float)
+    return arr[np.isfinite(arr)]
+
+
 def _nanmean(values: pd.Series | np.ndarray) -> float:
-    arr = pd.to_numeric(pd.Series(values), errors="coerce").dropna().to_numpy(dtype=float)
-    return float(np.mean(arr)) if len(arr) > 0 else float("nan")
+    arr = _to_clean_float_array(values)
+    return float(arr.mean()) if arr.size > 0 else float("nan")
 
 
 def _ewma_last(values: pd.Series | np.ndarray, halflife: float = 3.0) -> float:
-    arr = pd.to_numeric(pd.Series(values), errors="coerce").dropna().to_numpy(dtype=float)
-    if len(arr) == 0:
+    arr = _to_clean_float_array(values)
+    if arr.size == 0:
         return float("nan")
-    weights = np.power(0.5, np.arange(len(arr) - 1, -1, -1, dtype=float) / halflife)
-    return float(np.sum(arr * weights) / np.sum(weights))
+    weights = np.power(0.5, np.arange(arr.size - 1, -1, -1, dtype=float) / halflife)
+    return float(np.dot(arr, weights) / weights.sum())
 
 
 def _linear_slope(values: pd.Series | np.ndarray) -> float:
     """Inclinação linear da série recente (negativo = melhorando posição, positivo = piorando)."""
-    arr = pd.to_numeric(pd.Series(values), errors="coerce").dropna().to_numpy(dtype=float)
-    if len(arr) < 3:
+    arr = _to_clean_float_array(values)
+    if arr.size < 3:
         return float("nan")
-    x = np.arange(len(arr), dtype=float)
+    x = np.arange(arr.size, dtype=float)
     x_centered = x - x.mean()
     denom = float(np.dot(x_centered, x_centered))
     if denom <= 0:
@@ -261,6 +270,84 @@ def compute_historical_features_for_race(
             how="inner",
         ).sort_values("race_key")
 
+    # Pre-indexa agrupamentos por piloto e equipe uma unica vez por corrida (evita fatiamentos repetidos)
+    d_all_map = {str(k): g for k, g in hist.groupby("driver_id", sort=False)} if not hist.empty else {}
+    d_season_map = (
+        {str(k): g for k, g in season_hist.groupby("driver_id", sort=False)}
+        if not season_hist.empty
+        else {}
+    )
+    t_season_map = (
+        {str(k): g for k, g in season_hist.groupby("constructor_id", sort=False)}
+        if not season_hist.empty
+        else {}
+    )
+    # Lookup O(1) para duelo contra companheiro de equipe: (constructor_id, race_key) -> [(driver_id, finish_pct)]
+    team_race_finishes: dict[tuple[str, int], list[tuple[str, float]]] = {}
+    if not season_hist.empty:
+        for cons_k, rk_k, did_k, fp_k in zip(
+            season_hist["constructor_id"].tolist(),
+            season_hist["race_key"].tolist(),
+            season_hist["driver_id"].tolist(),
+            season_hist["finish_pct"].to_numpy(dtype=float, na_value=np.nan),
+            strict=False,
+        ):
+            if np.isfinite(fp_k):
+                team_race_finishes.setdefault((str(cons_k), int(rk_k)), []).append(
+                    (str(did_k), float(fp_k))
+                )
+
+    # Pre-calcula EWMA recente de cada linhagem de equipe uma unica vez por corrida
+    t_lineage_recent5_map: dict[str, float] = {}
+    if not hist.empty:
+        lin_by_race = hist.groupby(["constructor_lineage_id", "race_key"], sort=True)[
+            "finish_pct"
+        ].mean()
+        for lin_id, grp_s in lin_by_race.groupby(level=0, sort=False):
+            arr = grp_s.to_numpy(dtype=float, na_value=np.nan)[-5:]
+            t_lineage_recent5_map[str(lin_id)] = _ewma_last(arr, halflife=2.5)
+
+    # Pre-calcula estatísticas da equipe na temporada uma única vez por equipe
+    t_season_stats_map: dict[str, tuple[float, float, float, float]] = {}
+    for cid_k, grp in t_season_map.items():
+        starts = float(grp["race_key"].nunique())
+        avg_pct = _nanmean(grp["finish_pct"])
+        pts_pr = float(grp.groupby("race_key")["points"].sum().mean())
+        dnf_r = _nanmean(grp["is_dnf_num"])
+        t_season_stats_map[cid_k] = (starts, avg_pct, pts_pr, dnf_r)
+
+    q_driver_map = (
+        {str(k): g.sort_values("race_key") for k, g in q_work.groupby("driver_id", sort=False)}
+        if not q_work.empty
+        else {}
+    )
+    d_circ_map = (
+        {str(k): g for k, g in circuit_recent_df.groupby("driver_id", sort=False)}
+        if not circuit_recent_df.empty
+        else {}
+    )
+    t_circ_map = (
+        {str(k): g for k, g in circuit_recent_df.groupby("constructor_lineage_id", sort=False)}
+        if not circuit_recent_df.empty
+        else {}
+    )
+    t_circ_q_map = (
+        {str(k): g for k, g in circuit_recent_q.groupby("constructor_lineage_id", sort=False)}
+        if not circuit_recent_q.empty
+        else {}
+    )
+    sr_driver_map = (
+        {str(k): g for k, g in sr_sorted.groupby("driver_id", sort=False)}
+        if not sr_sorted.empty
+        else {}
+    )
+    pit_lineage_map = (
+        {str(k): g for k, g in pit_with_team.groupby("constructor_lineage_id", sort=False)}
+        if not pit_with_team.empty
+        else {}
+    )
+    empty_df = pd.DataFrame()
+
     rows: list[dict[str, Any]] = []
     rookie_codes: list[str] = []
 
@@ -269,98 +356,97 @@ def compute_historical_features_for_race(
         cons_id = str(ent["constructor_id"])
         lineage_id = str(ent["constructor_lineage_id"])
 
-        d_all = hist[hist["driver_id"] == did] if not hist.empty else pd.DataFrame()
-        d_season = season_hist[season_hist["driver_id"] == did] if not season_hist.empty else pd.DataFrame()
-        t_season = (
-            season_hist[season_hist["constructor_id"] == cons_id]
-            if not season_hist.empty
-            else pd.DataFrame()
-        )
-        t_lineage_all = (
-            hist[hist["constructor_lineage_id"] == lineage_id] if not hist.empty else pd.DataFrame()
-        )
+        d_all = d_all_map.get(did, empty_df)
+        d_season = d_season_map.get(did, empty_df)
 
-        # Estreante / mudança de equipe
+        # Estreante / mudança de equipe (usando listas/arrays NumPy sem copiar DataFrames)
         career_starts = float(len(d_all))
         is_rookie = 1.0 if career_starts == 0 else 0.0
         if is_rookie > 0:
             rookie_codes.append(str(ent.get("driver_code", did)))
 
-        driver_team_tenure = (
-            float((d_all["constructor_lineage_id"] == lineage_id).sum()) if not d_all.empty else 0.0
-        )
-        is_new_team = 0.0
         if not d_all.empty:
-            prev_year_rows = d_all[d_all["year"] < target_year]
-            if not prev_year_rows.empty:
-                last_prev_lineage = str(prev_year_rows.iloc[-1]["constructor_lineage_id"])
+            d_all_lin = d_all["constructor_lineage_id"].tolist()
+            d_all_years = d_all["year"].to_numpy(dtype=int)
+            driver_team_tenure = float(sum(1 for x in d_all_lin if str(x) == lineage_id))
+            prev_indices = np.nonzero(d_all_years < target_year)[0]
+            if prev_indices.size > 0:
+                last_prev_lineage = str(d_all_lin[int(prev_indices[-1])])
                 is_new_team = 1.0 if last_prev_lineage != lineage_id else 0.0
             else:
                 is_new_team = 1.0
+        else:
+            driver_team_tenure = 0.0
+            is_new_team = 0.0
 
         # Estatísticas do piloto na temporada atual (até r - 1)
         d_season_starts = float(len(d_season))
-        d_season_avg_fin = _nanmean(d_season["finish_position"]) if not d_season.empty else float("nan")
-        d_season_avg_pct = _nanmean(d_season["finish_pct"]) if not d_season.empty else float("nan")
-        d_season_pts_pr = _nanmean(d_season["points"]) if not d_season.empty else float("nan")
-        d_season_dnf = _nanmean(d_season["is_dnf_num"]) if not d_season.empty else float("nan")
-        d_season_racecraft = _nanmean(d_season["grid_gain"]) if not d_season.empty else float("nan")
+        if not d_season.empty:
+            d_season_avg_fin = _nanmean(d_season["finish_position"])
+            d_season_avg_pct = _nanmean(d_season["finish_pct"])
+            d_season_pts_pr = _nanmean(d_season["points"])
+            d_season_dnf = _nanmean(d_season["is_dnf_num"])
+            d_season_racecraft = _nanmean(d_season["grid_gain"])
+        else:
+            d_season_avg_fin = float("nan")
+            d_season_avg_pct = float("nan")
+            d_season_pts_pr = float("nan")
+            d_season_dnf = float("nan")
+            d_season_racecraft = float("nan")
 
-        # Quali na temporada atual
-        d_season_q = (
-            q_work[(q_work["year"] == target_year) & (q_work["driver_id"] == did)]
-            if not q_work.empty
-            else pd.DataFrame()
-        )
-        d_season_avg_q_pct = _nanmean(d_season_q["quali_pct"]) if not d_season_q.empty else float("nan")
+        # Quali na temporada atual e recente
+        d_q_all = q_driver_map.get(did, empty_df)
+        if not d_q_all.empty:
+            q_years = d_q_all["year"].to_numpy(dtype=int)
+            q_pcts = d_q_all["quali_pct"].to_numpy(dtype=float, na_value=np.nan)
+            d_season_avg_q_pct = _nanmean(q_pcts[q_years == target_year])
+            d_recent5_q_pct = _ewma_last(q_pcts[-5:], halflife=2.5)
+        else:
+            d_season_avg_q_pct = float("nan")
+            d_recent5_q_pct = float("nan")
 
-        # Duelo contra companheiro de equipe na temporada atual
+        # Duelo contra companheiro de equipe na temporada atual (O(1) via lookup)
         teammate_delta = float("nan")
-        if not d_season.empty and not t_season.empty:
+        if not d_season.empty:
             diffs: list[float] = []
-            for rk, d_row in d_season.groupby("race_key"):
-                mates = t_season[(t_season["race_key"] == rk) & (t_season["driver_id"] != did)]
-                if not mates.empty and pd.notna(d_row["finish_pct"].iloc[0]):
-                    mate_pct = _nanmean(mates["finish_pct"])
-                    if not np.isnan(mate_pct):
-                        diffs.append(float(d_row["finish_pct"].iloc[0]) - mate_pct)
+            for rk_val, fp_val in zip(
+                d_season["race_key"].tolist(),
+                d_season["finish_pct"].to_numpy(dtype=float, na_value=np.nan),
+                strict=False,
+            ):
+                if not np.isfinite(fp_val):
+                    continue
+                entries = team_race_finishes.get((cons_id, int(rk_val)), [])
+                mate_vals = [val for m_did, val in entries if m_did != did]
+                if mate_vals:
+                    diffs.append(float(fp_val) - float(np.mean(mate_vals)))
             if diffs:
                 teammate_delta = float(np.mean(diffs))
 
-        # Forma recente multi-temporada (últimas 3 e 5 corridas estritamente anteriores)
-        d_last3 = d_all.tail(3)
-        d_last5 = d_all.tail(5)
-        d_recent3_pct = _nanmean(d_last3["finish_pct"]) if not d_last3.empty else float("nan")
-        d_recent5_pct = _nanmean(d_last5["finish_pct"]) if not d_last5.empty else float("nan")
-        d_ewma_pct = _ewma_last(d_all.tail(10)["finish_pct"], halflife=3.0) if not d_all.empty else float("nan")
-        d_trend = _linear_slope(d_last5["finish_pct"]) if not d_last5.empty else float("nan")
-        d_recent5_dnf = _nanmean(d_last5["is_dnf_num"]) if not d_last5.empty else float("nan")
-        d_recent5_mech_dnf = _nanmean(d_last5["is_mech_dnf_num"]) if not d_last5.empty else float("nan")
+        # Forma recente multi-temporada via fatiamento NumPy (zero cópias DataFrame)
+        if not d_all.empty:
+            all_fp = d_all["finish_pct"].to_numpy(dtype=float, na_value=np.nan)
+            all_dnf = d_all["is_dnf_num"].to_numpy(dtype=float, na_value=np.nan)
+            all_mech = d_all["is_mech_dnf_num"].to_numpy(dtype=float, na_value=np.nan)
+            d_recent3_pct = _nanmean(all_fp[-3:])
+            d_recent5_pct = _nanmean(all_fp[-5:])
+            d_ewma_pct = _ewma_last(all_fp[-10:], halflife=3.0)
+            d_trend = _linear_slope(all_fp[-5:])
+            d_recent5_dnf = _nanmean(all_dnf[-5:])
+            d_recent5_mech_dnf = _nanmean(all_mech[-5:])
+        else:
+            d_recent3_pct = float("nan")
+            d_recent5_pct = float("nan")
+            d_ewma_pct = float("nan")
+            d_trend = float("nan")
+            d_recent5_dnf = float("nan")
+            d_recent5_mech_dnf = float("nan")
 
-        d_q_all = q_work[q_work["driver_id"] == did].sort_values("race_key") if not q_work.empty else pd.DataFrame()
-        d_recent5_q_pct = _ewma_last(d_q_all.tail(5)["quali_pct"], halflife=2.5) if not d_q_all.empty else float("nan")
-
-        # Estatísticas da equipe na temporada atual e recente por linhagem
-        t_season_starts = float(t_season["race_key"].nunique()) if not t_season.empty else 0.0
-        t_season_avg_pct = _nanmean(t_season["finish_pct"]) if not t_season.empty else float("nan")
-        t_season_pts_pr = (
-            float(t_season.groupby("race_key")["points"].sum().mean())
-            if not t_season.empty
-            else float("nan")
+        # Estatísticas da equipe na temporada atual e recente por linhagem (pré-calculadas)
+        t_season_starts, t_season_avg_pct, t_season_pts_pr, t_season_dnf = t_season_stats_map.get(
+            cons_id, (0.0, float("nan"), float("nan"), float("nan"))
         )
-        t_season_dnf = _nanmean(t_season["is_dnf_num"]) if not t_season.empty else float("nan")
-
-        # Últimas 5 corridas da linhagem da equipe (agregadas por corrida para não pesar 2x)
-        t_lin_by_race = (
-            t_lineage_all.groupby("race_key", as_index=False)["finish_pct"].mean().sort_values("race_key")
-            if not t_lineage_all.empty
-            else pd.DataFrame()
-        )
-        t_lineage_recent5_pct = (
-            _ewma_last(t_lin_by_race.tail(5)["finish_pct"], halflife=2.5)
-            if not t_lin_by_race.empty
-            else float("nan")
-        )
+        t_lineage_recent5_pct = t_lineage_recent5_map.get(lineage_id, float("nan"))
 
         # Combinação explícita com regra de fallback (temporada atual > recente com decaimento)
         w_d_season = min(1.0, d_season_starts / 3.0)
@@ -386,21 +472,9 @@ def compute_historical_features_for_race(
             t_effective_pct = float("nan")
 
         # Histórico nas últimas <=4 corridas no mesmo `circuit_id`
-        d_circ = (
-            circuit_recent_df[circuit_recent_df["driver_id"] == did]
-            if not circuit_recent_df.empty
-            else pd.DataFrame()
-        )
-        t_circ = (
-            circuit_recent_df[circuit_recent_df["constructor_lineage_id"] == lineage_id]
-            if not circuit_recent_df.empty
-            else pd.DataFrame()
-        )
-        t_circ_q = (
-            circuit_recent_q[circuit_recent_q["constructor_lineage_id"] == lineage_id]
-            if not circuit_recent_q.empty
-            else pd.DataFrame()
-        )
+        d_circ = d_circ_map.get(did, empty_df)
+        t_circ = t_circ_map.get(lineage_id, empty_df)
+        t_circ_q = t_circ_q_map.get(lineage_id, empty_df)
 
         d_circ_starts = float(len(d_circ))
         d_circ_avg_fin = _nanmean(d_circ["finish_position"]) if not d_circ.empty else float("nan")
@@ -418,18 +492,16 @@ def compute_historical_features_for_race(
         # Ritmo e consistência de voltas em corridas PASSADAS enriquecidas pelo FastF1
         d_hist_pace_rel = float("nan")
         d_hist_lap_cv = float("nan")
-        if not sr_sorted.empty:
-            d_sr = sr_sorted[sr_sorted["driver_id"] == did].tail(5)
-            if not d_sr.empty:
-                d_hist_pace_rel = _nanmean(d_sr["race_median_lap_rel"])
-                d_hist_lap_cv = _nanmean(d_sr["race_lap_consistency_cv"])
+        d_sr = sr_driver_map.get(did, empty_df).tail(5)
+        if not d_sr.empty:
+            d_hist_pace_rel = _nanmean(d_sr["race_median_lap_rel"])
+            d_hist_lap_cv = _nanmean(d_sr["race_lap_consistency_cv"])
 
         # Eficiência histórica de pit stops da equipe
         t_hist_pit_sec = float("nan")
-        if not pit_with_team.empty:
-            t_p = pit_with_team[pit_with_team["constructor_lineage_id"] == lineage_id].tail(10)
-            if not t_p.empty:
-                t_hist_pit_sec = _nanmean(t_p["avg_pit_duration_sec"])
+        t_p = pit_lineage_map.get(lineage_id, empty_df).tail(10)
+        if not t_p.empty:
+            t_hist_pit_sec = _nanmean(t_p["avg_pit_duration_sec"])
 
         row: dict[str, Any] = {
             "year": target_year,

@@ -139,11 +139,13 @@ class F1DataFetcher:
             self._throttle()
             try:
                 return fn(*args, **kwargs)
+            except ValueError:
+                raise
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc).lower()
                 is_rate_limit = "429" in msg or "too many requests" in msg or "rate" in msg
-                wait = (2.0**attempt) if is_rate_limit else (0.8 * attempt)
+                wait = (5.0 * (2 ** (attempt - 1))) if is_rate_limit else (1.0 * attempt)
                 if attempt < self.config.jolpica_max_retries:
                     logger.warning(
                         "Falha na chamada FastF1/Jolpica (tentativa %d/%d): %s. "
@@ -176,13 +178,23 @@ class F1DataFetcher:
                     if isinstance(df_item, pd.DataFrame) and not df_item.empty:
                         pairs.append((desc.iloc[i], df_item))
 
-            is_complete = getattr(resp, "is_complete", True)
-            if is_complete:
+            # FastF1 marca is_complete=False em toda página com offset > 0;
+            # verificamos offset + limit >= total e também tratamos ValueError("No more data").
+            headers = getattr(resp, "_response_headers", None)
+            if isinstance(headers, dict) and "total" in headers and "limit" in headers:
+                n_last = int(headers.get("offset", 0)) + int(headers.get("limit", 0))
+                if n_last >= int(headers.get("total", 0)):
+                    break
+            elif getattr(resp, "is_complete", True):
                 break
+
             next_fn = getattr(resp, "get_next_result_page", None)
             if next_fn is None:
                 break
-            resp = self._call_with_retry(next_fn)
+            try:
+                resp = self._call_with_retry(next_fn)
+            except ValueError:
+                break
 
         return pairs
 
@@ -577,12 +589,14 @@ class F1DataFetcher:
         before_year: int,
         jolpica_circuit_id: str | None = None,
         max_races: int = 4,
+        existing_years: set[int] | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Busca na Jolpica-F1 edições anteriores do mesmo circuito fora da janela principal.
 
         Garante que circuitos que retornaram ao calendário (ex.: Xangai, Ímola) obtenham
         ao menos as últimas 3 (até `max_races`) corridas anteriores quando existirem no histórico,
-        sempre respeitando o corte temporal estrito (`year < before_year`).
+        sempre respeitando o corte temporal estrito (`year < before_year`) e pulando anos que já
+        foram carregados na janela principal para economizar requisições.
         """
         query_cid = jolpica_circuit_id or circuit_id
         cache_key = f"{circuit_id}_before_{before_year}"
@@ -607,15 +621,18 @@ class F1DataFetcher:
             return pd.DataFrame(), pd.DataFrame()
 
         if seasons_df is None or len(seasons_df) == 0 or "season" not in seasons_df.columns:
+            self.cache.save_dataframe("circuit_history_races", cache_key, pd.DataFrame())
             return pd.DataFrame(), pd.DataFrame()
 
-        past_years = sorted(
+        skip_years = existing_years or set()
+        candidate_years = sorted(
             {
                 int(_safe_float(val))
                 for val in seasons_df["season"].tolist()
                 if not np.isnan(_safe_float(val)) and int(_safe_float(val)) < before_year
             }
         )[-max_races:]
+        past_years = [y for y in candidate_years if y not in skip_years]
 
         race_frames: list[pd.DataFrame] = []
         quali_frames: list[pd.DataFrame] = []
@@ -644,10 +661,10 @@ class F1DataFetcher:
 
         out_r = pd.concat(race_frames, ignore_index=True) if race_frames else pd.DataFrame()
         out_q = pd.concat(quali_frames, ignore_index=True) if quali_frames else pd.DataFrame()
-        if not out_r.empty:
-            self.cache.save_dataframe("circuit_history_races", cache_key, out_r)
-        if not out_q.empty:
-            self.cache.save_dataframe("circuit_history_quali", cache_key, out_q)
+        # Salva inclusive DataFrame vazio no cache para circuitos novos (ex.: Miami/Las Vegas)
+        # não consultarem novamente a API a cada execução
+        self.cache.save_dataframe("circuit_history_races", cache_key, out_r)
+        self.cache.save_dataframe("circuit_history_quali", cache_key, out_q)
         return out_r, out_q
 
     # ------------------------------------------------------------------
@@ -813,17 +830,20 @@ class F1DataFetcher:
             extra_q: list[pd.DataFrame] = []
             for cid, j_cid, before_y in target_circuits:
                 existing_editions = 0
+                existing_years: set[int] = set()
                 if not ds.race_results.empty:
                     sub = ds.race_results[
                         (ds.race_results["circuit_id"] == cid) & (ds.race_results["year"] < before_y)
                     ]
                     existing_editions = int(sub[["year", "round"]].drop_duplicates().shape[0])
+                    existing_years = {int(y) for y in sub["year"].unique().tolist()}
                 if existing_editions < self.config.min_circuit_history_races:
                     ext_r, ext_q = self.get_extended_circuit_history(
                         circuit_id=cid,
                         before_year=before_y,
                         jolpica_circuit_id=j_cid,
                         max_races=self.config.target_circuit_history_races,
+                        existing_years=existing_years,
                     )
                     if not ext_r.empty:
                         extra_r.append(ext_r)
